@@ -11,8 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use craft::host::{FileError, Files, PickId, PickKind, PickRequest, Picked, WriteIntent};
-use craft::platform::open::{DropTarget, DroppedFile, IntakeSender};
+use craft::host::{FileError, Files, PendingPick, PickId, PickKind, PickRequest, Picked, WriteIntent};
+use craft::platform::open::{DroppedFile, IntakeSender};
 
 use crate::bridge::{Bridge, SaveResult};
 
@@ -23,9 +23,9 @@ const DEFAULT_NAME: &str = "Document.docx";
 struct State {
     next: u64,
     /// Open pickers shown and not yet answered, oldest first.
-    opens: VecDeque<PickId>,
+    opens: VecDeque<(PickId, PickRequest)>,
     /// Bridge save id → (ticket, file name).
-    saves: HashMap<u64, (PickId, String)>,
+    saves: HashMap<u64, (PickId, String, PickRequest)>,
     /// Answers waiting for `take_answer`, by ticket.
     answers: HashMap<u64, Picked>,
 }
@@ -59,22 +59,22 @@ impl AndroidFiles {
         let mut state = self.lock();
         for (name, bytes) in polled.files {
             match state.opens.pop_front() {
-                Some(ticket) => {
+                Some((ticket, _)) => {
                     state.answers.insert(ticket.0, Picked::Contents(vec![(name, bytes)]));
                 }
                 None => {
                     let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)) };
-                    intake.dropped(vec![file], DropTarget::Elsewhere);
+                    intake.dropped(vec![file]);
                 }
             }
         }
         for _ in polled.cancelled_opens {
-            if let Some(ticket) = state.opens.pop_front() {
+            if let Some((ticket, _)) = state.opens.pop_front() {
                 state.answers.insert(ticket.0, Picked::Cancelled);
             }
         }
         for (id, result) in polled.saves {
-            if let Some((ticket, name)) = state.saves.remove(&id) {
+            if let Some((ticket, name, _)) = state.saves.remove(&id) {
                 let picked = match result {
                     SaveResult::Saved => Picked::Downloaded(name),
                     SaveResult::Cancelled => Picked::Cancelled,
@@ -101,7 +101,7 @@ impl Files for AndroidFiles {
         let ticket = state.ticket();
         match request.kind {
             PickKind::Open | PickKind::OpenMany => match self.bridge.request_open(&request.purpose) {
-                Ok(_) => state.opens.push_back(ticket),
+                Ok(_) => state.opens.push_back((ticket, request)),
                 Err(e) => {
                     log::error!("couldn't ask for the open picker: {e}");
                     state.answers.insert(ticket.0, Picked::Unavailable(e.to_string()));
@@ -125,13 +125,14 @@ impl Files for AndroidFiles {
     fn forget(&self, id: PickId) {
         let mut state = self.lock();
         state.answers.remove(&id.0);
-        state.opens.retain(|t| *t != id);
-        state.saves.retain(|_, (t, _)| *t != id);
+        state.opens.retain(|(t, _)| *t != id);
+        state.saves.retain(|_, (t, _, _)| *t != id);
     }
 
-    fn pick_pending(&self) -> bool {
+    fn pending_pick(&self) -> Option<PendingPick> {
         let state = self.lock();
-        !state.opens.is_empty() || !state.saves.is_empty()
+        let request = state.opens.front().map(|(_, r)| r.clone()).or_else(|| state.saves.values().next().map(|(_, _, r)| r.clone()))?;
+        Some(PendingPick { request, sheet: false })
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
@@ -160,7 +161,7 @@ impl Files for AndroidFiles {
         let name = request.file_name.clone().unwrap_or_else(|| DEFAULT_NAME.to_string());
         match self.bridge.request_save(&name, &bytes) {
             Ok(id) => {
-                state.saves.insert(id, (ticket, name));
+                state.saves.insert(id, (ticket, name, request));
             }
             Err(e) => {
                 state.answers.insert(ticket.0, Picked::Failed(format!("couldn't hand the file to Android: {e}")));

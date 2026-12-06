@@ -10,6 +10,7 @@ use wordcraft_doc::{Block, Pos, StoryRef};
 use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
+/// Returns the command specifications for the Layout tab (page setup, breaks, line numbers).
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("layout.margins", "Margins", "Layout › Page Setup", margins).params(
@@ -27,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("layout.size", "Size", "Layout › Page Setup", size).params(r#"{"name"?: "Letter|Legal|A4|…", "width"?: pt, "height"?: pt} (each side clamped to 7.2–1584 pt, 0.1–22 in; the section keeps its orientation)"#),
         CommandSpec::new("layout.columns", "Columns", "Layout › Page Setup", columns)
             .params(
-                r#"{"count": 1-12, "space"?: pt, "separator"?: bool, "preset"?: "left|right", "widths"?: [[width pt, space after pt], …] (unequal columns; sets the count), "apply"?: "section|document|forward"}"#,
+                r#"{"count": 1-12, "space"?: pt, "separator"?: bool, "preset"?: "left|right", "widths"?: [[width pt, space after pt], …] (unequal columns; sets the count), "apply"?: "section|document|forward|selection"} (default: selection when text is selected in the main text — section breaks around it — else section)"#,
             ),
         CommandSpec::new("layout.break", "Breaks", "Layout › Page Setup", breaks)
             .params(r#"{"kind": "page|column|textWrapping|nextPage|continuous|evenPage|oddPage"}"#),
@@ -39,16 +40,18 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("layout.manualHyphenation", "Manual Hyphenation", "Layout › Page Setup › Hyphenation", manual_hyphenation)
             .params(r#"{"from"?: Pos (default: the caret)} → the next word at a line end that could be hyphenated: {"word", "pos", "points": [char index], "suggest": char index} or {"done": true}"#)
             .pure(),
+        CommandSpec::new("layout.fitOnePage", "Fit One Page", "Layout › Page Setup", fit_page::fit_one_page)
+            .params(r#"{"maxDeltaPt"?: pt (default: 2.0), "stepPt"?: pt (default: the built-in discrete candidate table; when given, up to 20 fine steps), "adjustSpacing"?: bool (default: true)}"#),
         CommandSpec::new("layout.pageSetup", "Page Setup", "Layout › Page Setup", |s, v| {
             if let Some(props) = v.get("section") {
                 let mut new: SectionProps = serde_json::from_value(props.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
                 validate_section(&mut new)?;
                 return with_sect(s, |x| *x = new.clone());
             }
-            s.ui_requests.push(json!({"open": "pageSetup"}));
+            s.push_ui_request(json!({"open": "pageSetup"}));
             Ok(serde_json::to_value(sect(s)).unwrap_or(Value::Null))
         })
-        .params(r#"{"section"?: SectionProps} (replaces the whole section, headers and footers included; checked like Size, Margins, Columns, Line Numbers, Footnotes and Page Borders: non-finite numbers and margins that leave no room for text are refused; page sides 7.2–1584 pt, 1–12 columns with 0–300 pt gaps, header/footer/gutter 0–1584 pt, page border width 0.25–6 pt and distance 0–31 pt, note start 1–32767, line numbers start 1–32767, countBy 1–100, distance 0–1584 pt are clamped)"#),
+        .params(r#"{"section"?: SectionProps} (replaces the whole section, headers and footers included; checked like Size, Margins, Columns, Line Numbers, Footnotes and Page Borders: non-finite numbers and margins that leave no room for text are refused; negative marginTop/marginBottom are kept as exact margins and counted by their magnitude while negative marginLeft/marginRight clamp to 0; page sides 7.2–1584 pt, 1–12 columns with 0–300 pt gaps, header/footer/gutter 0–1584 pt, page border width 0.25–6 pt and distance 0–31 pt, note start 1–32767, line numbers start 1–32767, countBy 1–100, distance 0–1584 pt are clamped)"#),
         CommandSpec::new("layout.verticalAlign", "Vertical Alignment", "Layout › Page Setup › Layout", |s, v| {
             let va = wordcraft_doc::section::PageVAlign::parse(p::str(v, "value").unwrap_or_default());
             with_sect(s, |x| x.valign = va)
@@ -72,15 +75,21 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         CommandSpec::new("layout.pageNumberFormat", "Format Page Numbers", "Insert › Header & Footer › Page Number", |s, v| {
             let fmt = p::str(v, "format").map(wordcraft_doc::section::NumFormat::from_ooxml);
-            let start = p::u64(v, "start").map(|x| x.min(100_000) as u32);
             with_sect(s, |x| {
                 if let Some(f) = fmt {
                     x.page_num_format = f;
                 }
-                x.page_num_start = start;
+                // Left out entirely: the numbering keeps its start. Given as null: the pages
+                // number on from the section before (the dialog's "Continue from previous
+                // section"). A number: numbering starts there.
+                if v.get("start").is_some() {
+                    x.page_num_start = p::u64(v, "start").map(|n| n.min(100_000) as u32);
+                }
             })
         })
-        .params(r#"{"format"?: "decimal|lowerRoman|upperRoman|lowerLetter|upperLetter", "start"?: n}"#),
+        .params(
+            r#"{"format"?: "decimal|lowerRoman|upperRoman|lowerLetter|upperLetter", "start"?: n | null} ("start" left out: the numbering keeps its start; null: the pages number on from the section before; a number: numbering starts there)"#,
+        ),
         CommandSpec::new("layout.documentGrid", "Document Grid", "Layout › Page Setup › Document Grid", document_grid).params(
             r#"{"type"?: "none|lines|linesAndChars|snapToChars", "linesPerPage"?: n (sets the line pitch from the text height), "charsPerLine"?: n (sets the character pitch from the text width), "linePitch"?: pt, "charSpace"?: n (4096ths of a point added to the default font size: the character pitch)} — left out stays as it is; returns the grid with its lines per page and characters per line"#,
         ),
@@ -215,27 +224,123 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
     Ok(best.map(|(_, v)| v).unwrap_or_else(|| json!({"done": true})))
 }
 
-fn block_of(s: &Session) -> usize {
-    s.sel.focus.path.0.first().copied().unwrap_or(0) as usize
+/// Whether `sec` displays header/footer part `id` (directly or inherited from an earlier section).
+pub(crate) fn section_uses_hf_part(sections: &[(usize, &SectionProps)], sec: usize, id: u32) -> bool {
+    let slice = sections.get(..=sec).unwrap_or(sections);
+    [
+        slice.iter().rev().find_map(|(_, sp)| sp.headers.default),
+        slice.iter().rev().find_map(|(_, sp)| sp.headers.first),
+        slice.iter().rev().find_map(|(_, sp)| sp.headers.even),
+        slice.iter().rev().find_map(|(_, sp)| sp.footers.default),
+        slice.iter().rev().find_map(|(_, sp)| sp.footers.first),
+        slice.iter().rev().find_map(|(_, sp)| sp.footers.even),
+    ]
+    .contains(&Some(id))
+}
+
+/// Resolve the section index associated with a header, footer, or note part `id`.
+pub(crate) fn section_of_part(s: &Session, id: u32) -> usize {
+    let sections = s.doc.sections();
+    if s.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)) {
+        let uses_hf = |sec: usize| section_uses_hf_part(&sections, sec, id);
+        // The section of the page whose header or footer was opened decides: a footer inherited from
+        // an earlier section still belongs to the later section that shows it. It is kept apart
+        // from the page hint because a taller footer can repaginate the pages under it.
+        if let Some(sec) = s.hf_section.map(|sec| sec.min(sections.len().saturating_sub(1)))
+            && uses_hf(sec)
+        {
+            return sec;
+        }
+        // Entered without a page (Insert › Header, a page number): the page the hint names.
+        if let Some(pg) = s.cached_layout().and_then(|l| l.pages.get(s.page_hint)) {
+            let sec = pg.section.min(sections.len().saturating_sub(1));
+            if uses_hf(sec) {
+                return sec;
+            }
+        }
+        // Neither names a section that uses it (a stale page hint): the body position the header
+        // was entered from.
+        if let Some(ret) = &s.hf_return
+            && ret.focus.story == wordcraft_doc::StoryRef::Body
+        {
+            let sec = s.doc.section_index_of(ret.focus.path.0.first().copied().unwrap_or(0) as usize);
+            if uses_hf(sec) {
+                return sec;
+            }
+        }
+    }
+    for (i, (_, sp)) in sections.iter().enumerate() {
+        if [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(id)) {
+            return i;
+        }
+    }
+    for (bi, block) in s.doc.body.iter().enumerate() {
+        if let wordcraft_doc::Block::Para(p) = &**block {
+            for o in &p.objects {
+                if matches!(o, wordcraft_doc::para::InlineObject::NoteRef { id: nid, .. } if *nid == id) {
+                    return s.doc.section_index_of(bi);
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn section_index_of_focus(s: &Session) -> usize {
+    match s.sel.focus.story {
+        wordcraft_doc::StoryRef::Body => s.doc.section_index_of(s.sel.focus.path.0.first().copied().unwrap_or(0) as usize),
+        wordcraft_doc::StoryRef::Part(id) => section_of_part(s, id),
+    }
+}
+
+/// The caret's section, for the header and footer commands. In a header or footer it is the
+/// section of the caret's page when that page shows it: a section linked to the previous one
+/// shows that section's header, so the header alone names the earlier section (#3639).
+pub fn hf_section_of_focus(s: &mut Session) -> usize {
+    let wordcraft_doc::StoryRef::Part(id) = s.sel.focus.story else { return section_index_of_focus(s) };
+    let layout = s.layout();
+    match layout.pages.get(s.page_hint) {
+        Some(pg) if pg.header_story == Some(id) || pg.footer_story == Some(id) => pg.section,
+        _ => section_of_part(s, id),
+    }
+}
+
+/// The last body block of the caret's section ([`hf_section_of_focus`]), the block
+/// [`wordcraft_doc::Document::section_mut`] takes. In a header or footer the caret's block index
+/// counts that story's paragraphs, not the body's, so it would name another section (#3639).
+pub fn section_end_of_focus(s: &mut Session) -> usize {
+    let i = hf_section_of_focus(s);
+    s.doc.sections().get(i).map(|(end, _)| *end).unwrap_or(0)
 }
 
 pub fn sect(s: &Session) -> SectionProps {
-    let i = s.doc.section_index_of(block_of(s));
+    let i = section_index_of_focus(s);
     s.doc.sections().get(i).map(|(_, x)| (*x).clone()).unwrap_or_default()
 }
 
 /// The last block of each section of the selection.
 fn selected_section_ends(s: &Session) -> Vec<usize> {
     let (a, b) = s.sel.ordered();
-    let (i0, i1) = (a.path.0.first().copied().unwrap_or(0) as usize, b.path.0.first().copied().unwrap_or(0) as usize);
     let ends: Vec<usize> = s.doc.sections().iter().map(|(e, _)| *e).collect();
+    if a.story != wordcraft_doc::StoryRef::Body || b.story != wordcraft_doc::StoryRef::Body {
+        let i = section_index_of_focus(s);
+        return vec![ends.get(i).copied().unwrap_or(0)];
+    }
+    let (i0, i1) = (a.path.0.first().copied().unwrap_or(0) as usize, b.path.0.first().copied().unwrap_or(0) as usize);
     let first = ends.iter().position(|e| i0 <= *e).unwrap_or(0);
     let last = ends.iter().position(|e| i1 <= *e).unwrap_or(first);
     (first..=last).map(|k| ends.get(k).copied().unwrap_or(0)).collect()
 }
 
-/// Apply to the section(s) of the selection.
+/// Apply a mutation to each section touched by the current selection.
+///
+/// When the caret or selection is outside the body (such as in a header, footer, or note),
+/// refreshes the layout so the section resolved from the cached layout reflects the current
+/// document state before mutating section properties.
 pub(crate) fn with_sect(s: &mut Session, f: impl Fn(&mut SectionProps)) -> CmdResult {
+    if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
+        let _ = s.layout();
+    }
     for block in selected_section_ends(s) {
         f(s.doc.section_mut(block));
     }
@@ -400,8 +505,7 @@ fn validate_section(x: &mut SectionProps) -> Result<(), CmdError> {
     if x.page_w != x.page_h {
         x.landscape = x.page_w > x.page_h;
     }
-    x.margin_top = x.margin_top.max(0.0);
-    x.margin_bottom = x.margin_bottom.max(0.0);
+    // Negative top/bottom margins encode Word's exact (fixed) margins and must survive round-trips.
     x.margin_left = x.margin_left.max(0.0);
     x.margin_right = x.margin_right.max(0.0);
     x.header = x.header.clamp(0.0, x.page_h);
@@ -410,7 +514,8 @@ fn validate_section(x: &mut SectionProps) -> Result<(), CmdError> {
     // A page narrower than the usual text room (the smallest is 0.1") needs only margins that
     // leave the whole of it: zero margins, gutter included.
     let room = |side: f32| MIN_TEXT_ROOM.min(side);
-    if x.margin_left + x.margin_right + x.gutter > x.page_w - room(x.page_w) || x.margin_top + x.margin_bottom > x.page_h - room(x.page_h) {
+    if x.margin_left + x.margin_right + x.gutter > x.page_w - room(x.page_w) || x.margin_top.abs() + x.margin_bottom.abs() > x.page_h - room(x.page_h)
+    {
         return Err(CmdError::Params("margins leave no room for text".into()));
     }
     x.columns.space = x.columns.space.clamp(0.0, 300.0);
@@ -459,24 +564,31 @@ fn border_sides_mut(b: &mut Borders) -> impl Iterator<Item = &mut Border> {
 
 fn margins(s: &mut Session, v: &Value) -> CmdResult {
     let preset = p::str(v, "preset");
+    if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
+        let _ = s.layout();
+    }
     let (t, b, l, r) = match preset {
         Some(x) => match MARGIN_PRESETS.iter().find(|(id, _)| *id == x) {
             Some((_, [t, b, l, r])) => (*t, *b, *l, *r),
             None => return Err(CmdError::Params(format!("unknown preset `{x}`"))),
         },
         None => {
+            // A negative margin given counts as zero; one left out keeps its value, so an exact
+            // (negative) top or bottom from the file stays exact when another side changes, as
+            // in Word.
             let c = sect(s);
+            let given = |k: &str| p::f32(v, k).map(|m| m.max(0.0));
             (
-                p::f32(v, "top").unwrap_or(c.margin_top),
-                p::f32(v, "bottom").unwrap_or(c.margin_bottom),
-                p::f32(v, "left").unwrap_or(c.margin_left),
-                p::f32(v, "right").unwrap_or(c.margin_right),
+                given("top").unwrap_or(c.margin_top),
+                given("bottom").unwrap_or(c.margin_bottom),
+                given("left").unwrap_or(c.margin_left.max(0.0)),
+                given("right").unwrap_or(c.margin_right.max(0.0)),
             )
         }
     };
-    let gutter = p::f32(v, "gutter");
+    let gutter = p::f32(v, "gutter").map(|g| g.max(0.0));
     let cur = sect(s);
-    if !margins_fit((cur.page_w, cur.page_h), (t, b, l, r), gutter.unwrap_or(cur.gutter)) {
+    if !margins_fit((cur.page_w, cur.page_h), (t.abs(), b.abs(), l, r), gutter.unwrap_or(cur.gutter)) {
         return Err(CmdError::Params("margins leave no room for text".into()));
     }
     // A preset picks mirrored or not, as does `mirror` (Page Setup's Multiple pages); plain numbers
@@ -485,12 +597,12 @@ fn margins(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.settings.mirror_margins = on;
     }
     with_sect(s, |x| {
-        x.margin_top = t.max(0.0);
-        x.margin_bottom = b.max(0.0);
-        x.margin_left = l.max(0.0);
-        x.margin_right = r.max(0.0);
+        x.margin_top = t;
+        x.margin_bottom = b;
+        x.margin_left = l;
+        x.margin_right = r;
         if let Some(g) = gutter {
-            x.gutter = g.max(0.0);
+            x.gutter = g;
         }
     })
 }
@@ -512,6 +624,7 @@ pub fn margins_fit(page: (f32, f32), (t, b, l, r): (f32, f32, f32, f32), gutter:
 pub const MIN_PAGE_SIDE: f32 = 7.2;
 pub const MAX_PAGE_SIDE: f32 = 1584.0;
 
+/// Change paper size of the selected section(s) to the given dimensions or preset name.
 fn size(s: &mut Session, v: &Value) -> CmdResult {
     let (w, h) = if let Some(n) = p::str(v, "name") {
         let (_, w, h) = wordcraft_geom::PAPER_SIZES
@@ -526,12 +639,15 @@ fn size(s: &mut Session, v: &Value) -> CmdResult {
     let (w, h) = (w.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE), h.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE));
     // Each section keeps its orientation: the long side across in landscape, down in portrait.
     let oriented = |x: &SectionProps| if x.landscape { (w.max(h), w.min(h)) } else { (w.min(h), w.max(h)) };
+    if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
+        let _ = s.layout();
+    }
     let sections = s.doc.sections();
     let fits = |block: usize| {
         sections
             .iter()
             .find(|(e, _)| *e == block)
-            .is_none_or(|(_, x)| margins_fit(oriented(x), (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right), x.gutter))
+            .is_none_or(|(_, x)| margins_fit(oriented(x), (x.margin_top.abs(), x.margin_bottom.abs(), x.margin_left, x.margin_right), x.gutter))
     };
     if !selected_section_ends(s).into_iter().all(fits) {
         return Err(CmdError::Params(MARGINS_DONT_FIT.into()));
@@ -569,7 +685,9 @@ fn columns(s: &mut Session, v: &Value) -> CmdResult {
     // Equal columns keep one spacing; unequal ones remember the first gap for a later switch back.
     let space = widths.first().map(|w| w.1).unwrap_or(space);
     let cols = Columns { count: count as u32, space, separator: sep, widths };
-    match p::str(v, "apply").unwrap_or("section") {
+    // With text selected the gallery works on that text, as in Word (#2024).
+    let default = if selection_sectionable(s) { "selection" } else { "section" };
+    match p::str(v, "apply").unwrap_or(default) {
         "section" => with_sect(s, |x| x.columns = cols.clone()),
         "document" => {
             let ends: Vec<usize> = s.doc.sections().iter().map(|(e, _)| *e).collect();
@@ -585,8 +703,59 @@ fn columns(s: &mut Session, v: &Value) -> CmdResult {
             breaks(s, &json!({"kind": "continuous"}))?;
             with_sect(s, |x| x.columns = cols.clone())
         }
-        x => Err(CmdError::Params(format!("unknown apply `{x}` (section, document or forward)"))),
+        "selection" => {
+            selection_to_sections(s)?;
+            with_sect(s, |x| x.columns = cols.clone())
+        }
+        x => Err(CmdError::Params(format!("unknown apply `{x}` (section, document, forward or selection)"))),
     }
+}
+
+/// Whether the selection can become sections of its own: text selected in the main text, outside
+/// tables.
+pub fn selection_sectionable(s: &Session) -> bool {
+    let (a, b) = s.sel.ordered();
+    !s.sel.is_collapsed() && [a, b].iter().all(|p| p.story == StoryRef::Body && p.path.depth() == 0)
+}
+
+/// Columns for the selected text (#2024), as Word does it: a continuous section break where the
+/// selection starts and one where it ends, splitting paragraphs there, unless that end already
+/// meets a section boundary (the document's start or end, or a section break). The selection keeps
+/// its text, which is then the section(s) between.
+fn selection_to_sections(s: &mut Session) -> Result<(), CmdError> {
+    if !selection_sectionable(s) {
+        return Err(CmdError::Params("selected text in the main text, outside tables, is needed".into()));
+    }
+    let old = s.sel.clone();
+    let (a, mut b) = old.ordered();
+    let block = |p: &Pos| p.path.0.first().copied().unwrap_or(0) as usize;
+    let len = |s: &Session, p: &Pos| s.doc.para_at(p).map(|q| q.len()).unwrap_or(0);
+    let ends: Vec<usize> = s.doc.sections().iter().map(|(e, _)| *e).collect();
+    let after_break = |i: usize| i.checked_sub(1).is_some_and(|j| ends.contains(&j));
+    // A selection that took a section break with it ends before that break.
+    if b.off == 0 && block(&b) > block(&a) && after_break(block(&b)) {
+        let prev = Pos { path: wordcraft_doc::Path::top(block(&b) - 1), off: 0, ..b.clone() };
+        b = Pos { off: len(s, &prev), ..prev };
+    }
+    let last_block = s.doc.body.len().saturating_sub(1);
+    let end_break = !(b.off == len(s, &b) && (ends.contains(&block(&b)) || block(&b) == last_block));
+    let start_break = !(a.off == 0 && (block(&a) == 0 || after_break(block(&a))));
+    // The end first: the start's position doesn't move.
+    if end_break {
+        s.sel = Selection::caret(b.clone());
+        breaks(s, &json!({"kind": "continuous"}))?;
+    }
+    let (first, last) = if start_break {
+        s.sel = Selection::caret(a.clone());
+        breaks(s, &json!({"kind": "continuous"}))?;
+        let first = s.sel.focus.clone();
+        let last = shifted_by_split(&b, &a, &first);
+        (first, last)
+    } else {
+        (a, b)
+    };
+    s.sel = if old.anchor <= old.focus { Selection { anchor: first, focus: last } } else { Selection { anchor: last, focus: first } };
+    Ok(())
 }
 
 /// `[[width, space after], …]` in points: 1–12 columns, each at least 0.25", that fit the text
@@ -678,338 +847,7 @@ fn shifted_by_split(p: &Pos, at: &Pos, new: &Pos) -> Pos {
     q
 }
 
+mod fit_page;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn doc() -> Session {
-        Session::new(wordcraft_doc::Document::from_text("one\ntwo\nthree"))
-    }
-
-    fn with_section(f: impl Fn(&mut Value)) -> Value {
-        let mut v = serde_json::to_value(SectionProps::default()).unwrap();
-        f(&mut v);
-        json!({"section": v})
-    }
-
-    /// `layout.pageSetup {section}` checks the values like the dedicated commands do.
-    #[test]
-    fn page_setup_section_is_validated() {
-        let mut s = doc();
-        let before = sect(&s);
-        // Refused with an error, nothing changes: non-finite (overflowing), margins that leave no text room.
-        for (what, p) in [
-            ("inf width", with_section(|v| v["pageW"] = json!(1e300))),
-            ("inf margin", with_section(|v| v["marginTop"] = json!(1e300))),
-            ("inf header", with_section(|v| v["header"] = json!(1e300))),
-            ("inf column space", with_section(|v| v["columns"]["space"] = json!(1e300))),
-            ("inf column width", with_section(|v| v["columns"]["widths"] = json!([[1e300, 0.0], [100.0, 0.0]]))),
-            ("inf line number distance", with_section(|v| v["lineNumbers"] = json!({"distance": 1e300}))),
-            ("inf grid pitch", with_section(|v| v["docGrid"] = json!({"type": "lines", "linePitch": 1e300, "charSpace": 0}))),
-            ("inf border space", with_section(|v| v["pageBorders"] = json!({"top": {"style": "single", "width": 1.0, "space": 1e300}}))),
-            ("inf border width", with_section(|v| v["pageBorders"] = json!({"top": {"style": "single", "width": 1e300, "space": 1.0}}))),
-            ("margins > page", with_section(|v| v["marginLeft"] = json!(5000.0))),
-            ("margins eat the height", with_section(|v| v["marginTop"] = json!(700.0))),
-            ("gutter eats the width", with_section(|v| v["gutter"] = json!(600.0))),
-            ("negative page", with_section(|v| v["pageW"] = json!(-5.0))),
-            ("zero page height", with_section(|v| v["pageH"] = json!(0.0))),
-        ] {
-            assert!(s.run("layout.pageSetup", &p).is_err(), "{what}");
-            assert_eq!(sect(&s), before, "{what}");
-        }
-        // Clamped.
-        s.run(
-            "layout.pageSetup",
-            &with_section(|v| {
-                v["pageW"] = json!(100.0);
-                v["pageH"] = json!(100.0);
-                v["marginTop"] = json!(-10.0);
-                v["marginBottom"] = json!(0.0);
-                v["marginLeft"] = json!(0.0);
-                v["marginRight"] = json!(0.0);
-                v["header"] = json!(-3.0);
-                v["footer"] = json!(1e6);
-                v["columns"]["count"] = json!(1000);
-                v["columns"]["space"] = json!(-4.0);
-                v["lineNumbers"] = json!({"countBy": 0, "start": 0, "distance": 1e6, "restart": "page"});
-                v["docGrid"] = json!({"type": "lines", "linePitch": 1e9, "charSpace": 2_000_000_000});
-                v["pageNumStart"] = json!(4_000_000_000u64);
-                v["footnotePr"] = json!({"numStart": 4_000_000_000u64});
-                v["endnotePr"] = json!({"numStart": 0});
-                v["pageBorders"] =
-                    json!({"top": {"style": "single", "width": 1e6, "space": -5.0}, "left": {"style": "single", "width": 0.0, "space": 1e6}});
-            }),
-        )
-        .unwrap();
-        let x = sect(&s);
-        assert_eq!((x.page_w, x.page_h), (100.0, 100.0));
-        assert_eq!(x.margin_top, 0.0);
-        assert_eq!(x.header, 0.0);
-        assert_eq!(x.footer, x.page_h, "a footer distance stays on the page");
-        assert_eq!(x.columns.count, 12);
-        assert_eq!(x.columns.space, 0.0);
-        let l = x.line_numbers.unwrap();
-        assert_eq!((l.count_by, l.start, l.distance), (1, 1, 1584.0));
-        let g = x.doc_grid.unwrap();
-        assert_eq!((g.line_pitch, g.char_space), (wordcraft_doc::section::MAX_GRID_PITCH, wordcraft_doc::section::MAX_CHAR_SPACE));
-        assert_eq!(x.page_num_start, Some(100_000));
-        assert_eq!(x.footnote_pr.num_start, Some(wordcraft_doc::section::MAX_NOTE_START));
-        assert_eq!(x.endnote_pr.num_start, Some(1));
-        let b = x.page_borders.unwrap();
-        let (t, lf) = (b.top.unwrap(), b.left.unwrap());
-        assert_eq!((t.width, t.space), (6.0, 0.0));
-        assert_eq!((lf.width, lf.space), (0.25, 31.0));
-        // Huge pages clamp; columns and widths agree; orientation follows the sides.
-        let mut s = doc();
-        s.run(
-            "layout.pageSetup",
-            &with_section(|v| {
-                v["pageW"] = json!(1e5);
-                v["pageH"] = json!(792.0);
-                v["landscape"] = json!(false);
-                v["columns"]["count"] = json!(3);
-                v["columns"]["widths"] = json!(vec![json!([1.0, 1e5]); 40]);
-            }),
-        )
-        .unwrap();
-        let x = sect(&s);
-        assert_eq!(x.page_w, 1584.0);
-        assert!(x.landscape, "wider than tall is landscape");
-        assert_eq!(x.columns.widths.len(), 12);
-        assert_eq!(x.columns.count, 12, "the count follows the widths");
-        assert!(x.columns.widths.iter().all(|(w, sp)| *w >= 18.0 && (0.0..=300.0).contains(sp)));
-        // One width is no custom layout: equal columns.
-        s.run("layout.pageSetup", &with_section(|v| v["columns"]["widths"] = json!([[200.0, 0.0]]))).unwrap();
-        assert!(sect(&s).columns.widths.is_empty());
-    }
-
-    /// A valid section still applies as given.
-    #[test]
-    fn page_setup_section_applies_a_valid_one() {
-        let mut s = doc();
-        s.run(
-            "layout.pageSetup",
-            &with_section(|v| {
-                v["pageW"] = json!(595.0);
-                v["pageH"] = json!(842.0);
-                v["marginLeft"] = json!(50.0);
-                v["columns"]["count"] = json!(2);
-            }),
-        )
-        .unwrap();
-        let x = sect(&s);
-        assert_eq!((x.page_w, x.page_h, x.margin_left, x.columns.count), (595.0, 842.0, 50.0, 2));
-    }
-
-    /// A page smaller than the usual 36 pt of text room is fine with no margins; any margin or
-    /// gutter on it is refused.
-    #[test]
-    fn page_setup_section_allows_a_tiny_page_without_margins() {
-        let tiny = |m: f32, g: f32| {
-            with_section(|v| {
-                v["pageW"] = json!(7.2);
-                v["pageH"] = json!(20.0);
-                for k in ["marginTop", "marginBottom", "marginLeft", "marginRight"] {
-                    v[k] = json!(m);
-                }
-                v["gutter"] = json!(g);
-            })
-        };
-        let mut s = doc();
-        let before = sect(&s);
-        assert!(s.run("layout.pageSetup", &tiny(1.0, 0.0)).is_err(), "a margin on a tiny page");
-        assert!(s.run("layout.pageSetup", &tiny(0.0, 1.0)).is_err(), "a gutter on a tiny page");
-        assert_eq!(sect(&s), before);
-        s.run("layout.pageSetup", &tiny(0.0, 0.0)).unwrap();
-        assert_eq!((sect(&s).page_w, sect(&s).page_h), (7.2, 20.0));
-    }
-
-    /// Layout › Text Direction turns the section, or the table cell the caret is in; one undo step.
-    #[test]
-    fn text_direction_turns_the_section_or_the_cell() {
-        use wordcraft_doc::props::TextDirection;
-        let mut s = doc();
-        s.run("layout.textDirection", &json!({"value": "down"})).unwrap();
-        assert_eq!(sect(&s).text_direction, TextDirection::Down);
-        assert_eq!(text_direction_at(&s), TextDirection::Down);
-        // Without a value: the next one, like Word's button.
-        s.run("layout.textDirection", &json!({})).unwrap();
-        assert_eq!(sect(&s).text_direction, TextDirection::Up);
-        s.run("edit.undo", &json!({})).unwrap();
-        assert_eq!(sect(&s).text_direction, TextDirection::Down);
-        assert!(s.run("layout.textDirection", &json!({"value": "diagonal"})).is_err());
-        assert_eq!(sect(&s).text_direction, TextDirection::Down);
-        // In a table cell it turns the cell, not the section.
-        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
-        assert!(s.sel.focus.path.cell().is_some());
-        s.run("layout.textDirection", &json!({"value": "btLr"})).unwrap();
-        assert_eq!(text_direction_at(&s), TextDirection::Up);
-        assert_eq!(sect(&s).text_direction, TextDirection::Down);
-    }
-
-    /// #1206: each Margins and Columns preset is recognised after it's applied (Mirrored and
-    /// Office 2003 share three margins; mirror margins tell them apart), and a value no preset
-    /// gives is none of them.
-    #[test]
-    fn page_setup_presets_are_recognised() {
-        let mut s = doc();
-        for (id, _) in MARGIN_PRESETS {
-            s.run("layout.margins", &json!({"preset": id})).unwrap();
-            assert_eq!(margins_preset_at(&s), Some(id));
-        }
-        s.run("layout.margins", &json!({"left": 80.0})).unwrap();
-        assert_eq!(margins_preset_at(&s), None);
-        for (params, id) in [
-            (json!({"count": 2}), "two"),
-            (json!({"preset": "left"}), "left"),
-            (json!({"count": 3}), "three"),
-            (json!({"preset": "right"}), "right"),
-            (json!({"count": 1}), "one"),
-        ] {
-            s.run("layout.columns", &params).unwrap();
-            assert_eq!(columns_preset_at(&s), Some(id), "{params}");
-        }
-        s.run("layout.columns", &json!({"count": 4})).unwrap();
-        assert_eq!(columns_preset_at(&s), None);
-    }
-
-    /// #852: a continuous section break with text selected goes before the selection and keeps
-    /// it, as in Word; it used to delete the text, so the first section came out empty. Saved and
-    /// opened again, both sections' text lays out on page 1, the second below the first.
-    #[test]
-    fn section_break_keeps_the_selected_text() {
-        let mut s = Session::new(wordcraft_doc::Document::from_text("one\ntwo"));
-        s.run("select.text", &json!({"text": "one"})).unwrap();
-        s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
-        assert_eq!(s.selected_text(), "one");
-        assert_eq!(s.doc.sections().len(), 2);
-        let texts = |d: &wordcraft_doc::Document| -> Vec<String> {
-            d.body.iter().filter_map(|b| if let Block::Para(p) = &**b { Some(p.plain_text().to_string()) } else { None }).collect()
-        };
-        assert_eq!(texts(&s.doc), ["", "one", "two"]);
-        // A backward selection in the middle of a paragraph keeps its text and direction too.
-        let mut s = Session::new(wordcraft_doc::Document::from_text("alpha beta\ngamma"));
-        let p = |off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off };
-        s.sel = Selection { anchor: p(10), focus: p(6) };
-        s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
-        assert_eq!(s.selected_text(), "beta");
-        assert!(s.sel.anchor > s.sel.focus);
-        assert_eq!(texts(&s.doc), ["alpha ", "beta", "gamma"]);
-
-        // The issue's document: "one", a continuous break, "two" — both on page 1 after a round trip.
-        let mut s = Session::new(wordcraft_doc::Document::from_text("one\ntwo"));
-        s.run("select.text", &json!({"text": "one"})).unwrap();
-        s.run("caret.end", &json!({})).unwrap();
-        s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
-        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
-        assert_eq!(back.sections().len(), 2);
-        assert_eq!(back.last_section.start, SectionStart::Continuous);
-        let mut s = Session::new(back);
-        let l = s.layout();
-        assert_eq!(l.pages.len(), 1);
-        let mut lines: Vec<(String, f32)> = l.pages[0]
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                crate::layout::Placed::Lines { path, y, .. } => {
-                    let Some(Block::Para(p)) = s.doc.body.get(path.last()).map(|b| &**b) else { return None };
-                    (!p.plain_text().is_empty()).then(|| (p.plain_text().to_string(), *y))
-                }
-                _ => None,
-            })
-            .collect();
-        lines.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let order: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(order, ["one", "two"]);
-    }
-
-    /// More Columns: unequal widths with a line between, as one undo step.
-    #[test]
-    fn unequal_columns_with_a_line_between() {
-        let mut s = doc();
-        let tw = sect(&s).text_width();
-        s.run("layout.columns", &json!({"widths": [[150.0, 24.0], [tw - 174.0, 0.0]], "separator": true})).unwrap();
-        let c = sect(&s).columns;
-        assert_eq!((c.count, c.separator, c.widths.len()), (2, true, 2));
-        assert_eq!(c.widths.first(), Some(&(150.0, 24.0)));
-        s.run("edit.undo", &json!({})).unwrap();
-        assert_eq!(sect(&s).columns, Columns::default());
-        // Too wide, too narrow, too many, or nonsense: refused.
-        for bad in [json!([[tw, 36.0], [100.0, 0.0]]), json!([[5.0, 0.0], [100.0, 0.0]]), json!(vec![[40.0, 0.0]; 13]), json!("x")] {
-            assert!(s.run("layout.columns", &json!({"widths": bad})).is_err(), "{bad}");
-        }
-    }
-
-    /// Apply to: the whole document, or from the caret on (a continuous section break first).
-    #[test]
-    fn columns_apply_to_the_document_or_from_the_caret_on() {
-        let mut s = doc();
-        s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
-        s.run("layout.columns", &json!({"count": 3, "apply": "document"})).unwrap();
-        assert!(s.doc.sections().iter().all(|(_, x)| x.columns.count == 3));
-        let mut s = doc();
-        s.run("caret.docEnd", &json!({})).unwrap();
-        s.run("layout.columns", &json!({"count": 2, "apply": "forward"})).unwrap();
-        let counts: Vec<u32> = s.doc.sections().iter().map(|(_, x)| x.columns.count).collect();
-        assert_eq!(counts, vec![1, 2]);
-        assert_eq!(s.doc.last_section.start, SectionStart::Continuous);
-        assert!(s.run("layout.columns", &json!({"count": 2, "apply": "elsewhere"})).is_err());
-    }
-
-    /// #407 Line Numbers options: start, count by, distance and restart; options alone keep the
-    /// restart mode, `none` turns numbering off.
-    #[test]
-    fn line_numbering_options() {
-        use wordcraft_doc::section::LineNumberRestart;
-        let mut s = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
-        s.run("layout.lineNumbers", &json!({"value": "restartSection", "start": 5, "countBy": 2, "distance": 18})).unwrap();
-        let l = s.doc.last_section.line_numbers.clone().unwrap();
-        assert_eq!((l.start, l.count_by, l.distance, l.restart), (5, 2, 18.0, LineNumberRestart::Section));
-        s.run("layout.lineNumbers", &json!({"countBy": 1e9, "start": -3})).unwrap();
-        let l = s.doc.last_section.line_numbers.clone().unwrap();
-        assert_eq!((l.start, l.count_by, l.restart), (5, 100, LineNumberRestart::Section), "clamped, mode kept");
-        s.run("layout.lineNumbers", &json!({"value": "none"})).unwrap();
-        assert!(s.doc.last_section.line_numbers.is_none());
-        assert!(s.run("layout.lineNumbers", &json!({"value": "sometimes"})).is_err());
-    }
-
-    /// #407 Hyphenation Options: options don't toggle automatic hyphenation; Manual finds a
-    /// word at a line start that would fit hyphenated on the line above, and an optional hyphen
-    /// there breaks the word.
-    #[test]
-    fn hyphenation_options_and_manual_hyphenation() {
-        let mut s = Session::new(wordcraft_doc::Document::from_text(
-            &"a extraordinarily be uncharacteristic of responsibilities the considerations ".repeat(12),
-        ));
-        let r = s.run("layout.hyphenation", &json!({"zone": 36, "caps": false, "limit": 3})).unwrap();
-        assert_eq!(r, json!({"value": false, "zone": 36.0, "caps": false, "limit": 3}));
-        s.run("layout.hyphenation", &json!({})).unwrap();
-        assert!(s.doc.settings.auto_hyphenation, "nothing given toggles");
-        s.run("layout.hyphenation", &json!({"value": false})).unwrap();
-        // Accept every candidate (which words they are depends on the fonts).
-        let mut found = 0;
-        let mut from = json!(null);
-        while found < 5 {
-            let c = s.run("layout.manualHyphenation", &json!({"from": from})).unwrap();
-            if c["done"] == true {
-                break;
-            }
-            let word = c["word"].as_str().unwrap().to_string();
-            let pts = c["points"].as_array().unwrap();
-            assert!(!pts.is_empty() && pts.contains(&c["suggest"]), "{c}");
-            let at = c["suggest"].as_u64().unwrap() as usize;
-            let mut pos = c["pos"].clone();
-            let off = pos["off"].as_u64().unwrap() as usize + word.char_indices().nth(at).unwrap().0;
-            pos["off"] = json!(off);
-            s.run("caret.set", &json!({"pos": pos})).unwrap();
-            s.run("text.optionalHyphen", &json!({})).unwrap();
-            pos["off"] = json!(off + word.len());
-            from = pos;
-            found += 1;
-        }
-        // Some line of thirty or so starts with a long word that fits hyphenated above, whatever the font.
-        assert!(found > 0, "no candidates");
-        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).matches('\u{ad}').count(), found);
-        assert!(s.run("layout.manualHyphenation", &json!({"from": {"block": 999, "off": 0}})).unwrap()["done"] == true);
-    }
-}
+mod tests;

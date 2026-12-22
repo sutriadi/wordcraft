@@ -9,7 +9,9 @@
 //! an operator or space; a parenthesised operand loses its parentheses). `^`/`_` with nothing
 //! before them are pre-scripts. A top-level `#` numbers the equation (`E=mc^2#(1)`).
 
-use crate::math::{Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, any_too_deep, is_nary_char, math_class, merge_runs, too_deep};
+use crate::math::{
+    Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, WRAP_DEPTH, any_too_deep, is_nary_char, math_class, merge_runs, too_deep,
+};
 
 /// Function names set upright and applied to the following operand.
 pub const FUNCTION_NAMES: &[&str] = &[
@@ -17,6 +19,18 @@ pub const FUNCTION_NAMES: &[&str] = &[
     "gcd", "hom", "inf", "ker", "lg", "lim", "liminf", "limsup", "ln", "log", "max", "min", "mod", "Pr", "sec", "sech", "sin", "sinh", "sup", "tan",
     "tanh",
 ];
+
+/// Length of the longest of [`FUNCTION_NAMES`].
+const MAX_NAME: usize = {
+    let (mut max, mut i) = (0, 0);
+    while i < FUNCTION_NAMES.len() {
+        if FUNCTION_NAMES[i].len() > max {
+            max = FUNCTION_NAMES[i].len();
+        }
+        i += 1;
+    }
+    max
+};
 
 /// Function names whose subscripts go underneath (`lim_(n→∞)`).
 const LIMIT_NAMES: &[&str] = &["lim", "liminf", "limsup", "max", "min", "sup", "inf", "det", "gcd", "Pr"];
@@ -160,7 +174,7 @@ impl P {
                         out.push(self.prescript(stops));
                     } else {
                         self.i += 1;
-                        let s = self.script_operand(stops);
+                        let s = self.script_chain(c, stops, 0);
                         if out.last().is_some_and(too_deep) {
                             out.push(text(c));
                             out.extend(s);
@@ -339,7 +353,7 @@ impl P {
     /// A prefix structure after its character.
     fn prefix(&mut self, c: char, stops: &[char]) -> MNode {
         match c {
-            '√' | '∛' | '∜' => {
+            '√'..='∜' => {
                 let mut deg = match c {
                     '∛' => vec![text('3')],
                     '∜' => vec![text('4')],
@@ -410,10 +424,12 @@ impl P {
     fn word(&mut self, stops: &[char]) -> Arg {
         let start = self.i;
         let mut end = start;
-        while self.c.get(end).is_some_and(|c| c.is_ascii_alphabetic()) {
+        // Look no further than the longest name (and one past it, to see the run is longer): a
+        // scan to the end of every run made a long run of letters quadratic (CWE-407).
+        while end - start <= MAX_NAME && self.c.get(end).is_some_and(char::is_ascii_alphabetic) {
             end += 1;
         }
-        let word: String = self.c.get(start..end).unwrap_or(&[]).iter().collect();
+        let word: String = if end - start > MAX_NAME { String::new() } else { self.c.get(start..end).unwrap_or(&[]).iter().collect() };
         if !FUNCTION_NAMES.contains(&word.as_str()) {
             self.i = start + 1;
             return vec![text(self.c.get(start).copied().unwrap_or(' '))];
@@ -435,11 +451,14 @@ impl P {
             }
             Some(c @ ('^' | '_')) => {
                 self.i += 1;
-                let s = self.script_operand(stops);
+                // `sin^2^3` nests to the right like any other script (#6074).
+                let s = self.script_chain(c, stops, 0);
                 let mut n = attach_script(Some(MNode::Run(MRun::plain(word.clone()))), c == '^', s);
-                if let Some(c2 @ ('^' | '_')) = self.peek() {
+                // Only the other script joins it, and it nests the same way (`log_2^3`, `sin^2_a_b`);
+                // the same one again is what the chain left at its depth cap.
+                if let Some(c2 @ ('^' | '_')) = self.peek().filter(|&c2| c2 != c) {
                     self.i += 1;
-                    let s2 = self.script_operand(stops);
+                    let s2 = self.script_chain(c2, stops, 0);
                     n = attach_script(Some(n), c2 == '^', s2);
                 }
                 vec![n]
@@ -451,7 +470,11 @@ impl P {
             self.i += 1;
         }
         let next = self.peek();
-        let applies = next.is_some_and(|c| !stops.contains(&c) && !is_closer(c) && (!is_boundary(c) || c == '(' || matches!(c, '−' | '-' | '+')));
+        // A `^`/`_` here is one the name did not take (the chain's depth cap, a space before it, a
+        // limit name, a mixed pair that already has both scripts): text for `expr`, not an operand.
+        let applies = next.is_some_and(|c| {
+            !stops.contains(&c) && !is_closer(c) && !matches!(c, '^' | '_') && (!is_boundary(c) || c == '(' || matches!(c, '−' | '-' | '+'))
+        });
         if !applies {
             return name;
         }
@@ -556,7 +579,7 @@ impl P {
                 }
                 out.pop()
             };
-            if !matches!(c, '^' | '_') && !(matches!(c, '┬' | '┴') && self.no_limits == 0) && !is_combining(c) {
+            if !(matches!(c, '^' | '_') || matches!(c, '┬' | '┴') && self.no_limits == 0 || is_combining(c)) {
                 break;
             }
             // The base is already deep: the operator is text (see `too_deep`).
@@ -570,7 +593,7 @@ impl P {
             }
             match c {
                 '^' | '_' => {
-                    let s = self.script_operand(stops);
+                    let s = self.script_chain(c, stops, 0);
                     let b = base(out);
                     out.push(attach_script(b, c == '^', s));
                 }
@@ -587,8 +610,35 @@ impl P {
         }
     }
 
-    /// A script or limit: a parenthesised group, a structure, a number, a signed operand or one
-    /// character.
+    /// A script operand, with the same script operator after it nested inside: `a^b^c` is
+    /// `a^(b^c)`, as Word builds it (#6074). The chain stops at `WRAP_DEPTH` like every other
+    /// wrap, so `x^1^1^1…` stays shallow (#1456); the operator left at the cap is text for the caller,
+    /// and `expr` starts a new chain on the operands after it. The cap holds for the whole tree too:
+    /// when the operands are deep themselves, a level that would make it too deep keeps its operator
+    /// as text, as `expr` does.
+    fn script_chain(&mut self, op: char, stops: &[char], level: usize) -> Arg {
+        let s = self.script_operand(stops);
+        if self.peek() != Some(op) || s.is_empty() || level + 1 >= WRAP_DEPTH || self.tired() || any_too_deep(&s) {
+            return s;
+        }
+        self.i += 1;
+        self.depth += 1;
+        let inner = self.script_chain(op, stops, level + 1);
+        self.depth -= 1;
+        let (kind, sub, sup) = if op == '^' { (ScriptKind::Sup, Vec::new(), inner) } else { (ScriptKind::Sub, inner, Vec::new()) };
+        let node = MNode::Script { kind, base: s, sub, sup };
+        if !too_deep(&node) {
+            return vec![node];
+        }
+        let MNode::Script { base: mut out, sub, sup, .. } = node else { return Vec::new() };
+        out.push(text(op));
+        out.extend(sub);
+        out.extend(sup);
+        out
+    }
+
+    /// A script or limit: a parenthesised group, a structure, a number, a signed operand, a run of
+    /// letters (and digits) or one other character.
     fn script_operand(&mut self, stops: &[char]) -> Arg {
         if self.tired() {
             return self.rest();
@@ -612,7 +662,7 @@ impl P {
             Some(c) if is_prefix(c) || closer(c).is_some() => self.atom(stops),
             Some(c) if c.is_ascii_digit() => {
                 let start = self.i;
-                while self.peek().is_some_and(|k| k.is_ascii_digit() || k == '.') {
+                while self.peek().is_some_and(|k| k.is_alphanumeric() || k == '.') {
                     self.i += 1;
                 }
                 let t: String = self.c.get(start..self.i).unwrap_or(&[]).iter().collect();
@@ -624,10 +674,16 @@ impl P {
                 v.extend(self.script_operand(stops));
                 v
             }
-            Some(c) if c.is_ascii_alphabetic() => {
-                // A function name as a script (`e^sin x` is rare): one letter.
-                self.i += 1;
-                vec![text(c)]
+            Some(c) if c.is_alphabetic() => {
+                // Word (#1609): the whole run of letters and digits up to a space or operator, so
+                // `V_dd` is V with a subscript `dd`, exactly like `V_(dd)`.
+                let start = self.i;
+                while self.peek().is_some_and(char::is_alphanumeric) {
+                    self.i += 1;
+                }
+                let t: String = self.c.get(start..self.i).unwrap_or(&[]).iter().collect();
+                // A known function name stays upright, as Word builds it.
+                vec![MNode::Run(if FUNCTION_NAMES.contains(&t.as_str()) { MRun::plain(t) } else { MRun::new(t) })]
             }
             Some(c) if !stops.contains(&c) && c != ' ' && !is_closer(c) => {
                 self.i += 1;

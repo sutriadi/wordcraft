@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, ParaProps, Rgb, TextColor, Underline, VAlign};
-use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart, TableStyleParts, TableStyleProps};
+use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, Rgb, TextColor, Underline, VAlign};
+use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart, TableStyleParts, TableStyleProps, is_normal_table_name};
 use wordcraft_doc::{Block, Table};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
@@ -82,6 +82,17 @@ fn current_table_style(s: &Session) -> Option<String> {
     s.doc.table(s.sel.focus.story, &tp)?.props.style.clone()
 }
 
+/// Refuse Normal Table's names for any other table style (`id`, or a new one). A table style with
+/// one of them is read as Normal Table, which gives a table nothing, so it would show none of its
+/// formatting. Word refuses the name too ("This style name already exists or is reserved for a
+/// built-in style", measured in Word for Windows).
+pub(crate) fn check_normal_table_name(s: &Session, name: &str, id: Option<&str>) -> Result<(), CmdError> {
+    if is_normal_table_name(name) && !id.and_then(|i| s.doc.styles.get(i)).is_some_and(Style::is_normal_table) {
+        return Err(CmdError::Failed(format!("`{name}` is reserved for the built-in Normal Table style")));
+    }
+    Ok(())
+}
+
 /// The style `table.newStyle` would add for `v`, validated.
 fn build_new(s: &Session, v: &Value) -> Result<Style, CmdError> {
     let name = p::req_str(v, "name")?.trim().to_string();
@@ -91,12 +102,21 @@ fn build_new(s: &Session, v: &Value) -> Result<Style, CmdError> {
     if s.doc.styles.find(&name).is_some() {
         return Err(CmdError::Failed(format!("a style named `{name}` already exists")));
     }
+    check_normal_table_name(s, &name, None)?;
     let based_on = match p::str(v, "basedOn") {
         Some(b) => Some(table_style_id(s, b).ok_or_else(|| CmdError::Params(format!("no table style `{b}`")))?),
         None => table_style_id(s, "TableGrid").or_else(|| table_style_id(s, "TableNormal")),
     };
     let id = s.doc.styles.new_id(&name);
     let mut st = Style { id, name, kind: StyleKind::Table, based_on, priority: Some(99), ..Default::default() };
+    // Bands of one row and one column unless the style it's based on sets them: Word, like us,
+    // reads a style with no band size as having no bands (#3415).
+    let base = st.based_on.as_deref().and_then(|b| s.doc.styles.table_style(b)).map(|t| t.parts).unwrap_or_default();
+    if base.band_size.is_none() || base.col_band_size.is_none() {
+        let parts = st.table.get_or_insert_with(TableStyleParts::default);
+        parts.band_size = base.band_size.is_none().then_some(1);
+        parts.col_band_size = base.col_band_size.is_none().then_some(1);
+    }
     edit(&mut st, v)?;
     Ok(st)
 }
@@ -104,7 +124,7 @@ fn build_new(s: &Session, v: &Value) -> Result<Style, CmdError> {
 fn new_style(s: &mut Session, v: &Value) -> CmdResult {
     let st = build_new(s, v)?;
     let id = st.id.clone();
-    s.doc.styles.upsert(st);
+    Arc::make_mut(&mut s.doc.styles).upsert(st);
     s.dirty = true;
     if p::bool(v, "apply").unwrap_or(true) {
         apply(s, &id)?;
@@ -123,7 +143,7 @@ fn target(s: &Session, v: &Value) -> Result<String, CmdError> {
 fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let st = build_modified(s, v)?;
     let id = st.id.clone();
-    s.doc.styles.upsert(st);
+    Arc::make_mut(&mut s.doc.styles).upsert(st);
     s.dirty = true;
     if p::bool(v, "apply").unwrap_or(false) {
         apply(s, &id)?;
@@ -136,9 +156,12 @@ fn build_modified(s: &Session, v: &Value) -> Result<Style, CmdError> {
     let id = target(s, v)?;
     let rename = p::str(v, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &rename
-        && s.doc.styles.find(n).is_some_and(|x| x.id != id)
+        && s.doc.styles.name_taken(&id, n)
     {
         return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
+    }
+    if let Some(n) = &rename {
+        check_normal_table_name(s, n, Some(&id))?;
     }
     let based_on = match p::str(v, "basedOn") {
         Some(b) => {
@@ -181,7 +204,7 @@ pub fn preview(s: &Session, v: &Value) -> Option<TableStyleProps> {
         build_new(s, &v).ok()?
     };
     let id = st.id.clone();
-    let mut sheet = s.doc.styles.clone();
+    let mut sheet = (*s.doc.styles).clone();
     sheet.upsert(st);
     sheet.table_style(&id)
 }
@@ -206,7 +229,7 @@ pub fn delete(s: &mut Session, id: &str) -> CmdResult {
         return Err(CmdError::Failed(format!("`{}` is a built-in table style and can't be deleted", st.name)));
     }
     let mut rebased = Vec::new();
-    for child in s.doc.styles.styles.iter_mut().filter(|c| c.based_on.as_deref() == Some(id.as_str())) {
+    for child in Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|c| c.based_on.as_deref() == Some(id.as_str())) {
         let mut para = st.para.clone();
         para.overlay(&child.para);
         child.para = para;
@@ -223,7 +246,7 @@ pub fn delete(s: &mut Session, id: &str) -> CmdResult {
         child.based_on = st.based_on.clone();
         rebased.push(child.id.clone());
     }
-    s.doc.styles.styles.retain(|x| x.id != id);
+    Arc::make_mut(&mut s.doc.styles).styles.retain(|x| x.id != id);
     let fallback = table_style_id(s, "TableGrid");
     let mut tables = restyle(&mut s.doc.body, &id, fallback.as_deref(), 0);
     for part in s.doc.parts.values_mut() {
@@ -318,8 +341,7 @@ fn edit(st: &mut Style, v: &Value) -> Result<(), CmdError> {
         parts.band_size = n.as_u64().map(|n| n.clamp(1, 1000) as u32);
         st.table = (parts != TableStyleParts::default()).then_some(parts);
     }
-    if let Some(pp) = v.get("para") {
-        let pp: ParaProps = serde_json::from_value(pp.clone()).map_err(|e| CmdError::Params(format!("para: {e}")))?;
+    if let Some(pp) = p::props(v, "para")? {
         st.para.overlay(&pp);
         st.para.style = None;
         st.para.numbering = None;

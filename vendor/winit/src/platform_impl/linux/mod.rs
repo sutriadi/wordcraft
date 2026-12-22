@@ -25,6 +25,7 @@ use crate::event_loop::{
 use crate::icon::Icon;
 use crate::keyboard::Key;
 use crate::platform::pump_events::PumpStatus;
+use crate::platform::startup_notify;
 #[cfg(x11_platform)]
 use crate::platform::x11::{WindowType as XWindowType, XlibErrorHook};
 use crate::window::{
@@ -38,6 +39,7 @@ pub(crate) use crate::icon::RgbaIcon as PlatformIcon;
 pub(crate) use crate::platform_impl::Fullscreen;
 
 pub(crate) mod common;
+mod startup_token;
 #[cfg(wayland_platform)]
 pub(crate) mod wayland;
 #[cfg(x11_platform)]
@@ -85,6 +87,7 @@ pub struct X11WindowAttributes {
     pub base_size: Option<Size>,
     pub override_redirect: bool,
     pub x11_window_types: Vec<XWindowType>,
+    pub skip_taskbar: bool,
 
     /// The parent window to embed this window into.
     pub embed_window: Option<x11rb::protocol::xproto::Window>,
@@ -103,6 +106,7 @@ impl Default for PlatformSpecificWindowAttributes {
                 base_size: None,
                 override_redirect: false,
                 x11_window_types: vec![XWindowType::Normal],
+                skip_taskbar: false,
                 embed_window: None,
             },
         }
@@ -290,16 +294,23 @@ impl Window {
     #[inline]
     pub(crate) fn new(
         window_target: &ActiveEventLoop,
-        attribs: WindowAttributes,
+        mut attribs: WindowAttributes,
     ) -> Result<Self, RootOsError> {
+        let given = attribs.platform_specific.activation_token.take();
         match *window_target {
             #[cfg(wayland_platform)]
             ActiveEventLoop::Wayland(ref window_target) => {
-                wayland::Window::new(window_target, attribs).map(Window::Wayland)
+                startup_token::with_token(given, startup_notify::WAYLAND_VAR, |token| {
+                    attribs.platform_specific.activation_token = token;
+                    wayland::Window::new(window_target, attribs).map(Window::Wayland)
+                })
             },
             #[cfg(x11_platform)]
             ActiveEventLoop::X(ref window_target) => {
-                x11::Window::new(window_target, attribs).map(Window::X)
+                startup_token::with_token(given, startup_notify::X11_VAR, |token| {
+                    attribs.platform_specific.activation_token = token;
+                    x11::Window::new(window_target, attribs).map(Window::X)
+                })
             },
         }
     }

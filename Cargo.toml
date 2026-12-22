@@ -205,7 +205,7 @@ egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev
 eframe = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-# Upstream's winit fork (storytold/winit a517b38), vendored with Android patches: mouse hover/buttons/wheel
+# Upstream's winit fork (storytold/winit 60d49be), vendored with Android patches: mouse hover/buttons/wheel
 # and keyboard modifiers (winit 0.30 drops them on Android). See vendor/winit/src/platform_impl/android/mod.rs.
 winit = { path = "vendor/winit" }
 

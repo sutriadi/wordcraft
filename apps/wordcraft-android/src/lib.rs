@@ -132,12 +132,15 @@ pub fn run(options: eframe::NativeOptions, bridge_root: PathBuf) -> eframe::Resu
             let wake_ctx = ctx.clone();
             let (intake, sender) = FileIntake::new(Wake::new(move || wake_ctx.request_repaint()));
             let region = wordcraft_ui_egui::i18n::system_region();
-            let mut session = Session::new(wordcraft_engine::blank_document(&region));
+            let mut session = Session::new(wordcraft_engine::doc::Document::new());
             session.system_region = region;
             let services = Services { intake: Some(intake), ..Default::default() };
             let mut app = WordApp::new(session, services).with_host(host).with_settings(settings.clone());
             // No folder the app may write to behind the user's back: saving always asks (SAF).
             app.autosave = false;
+            // The first blank document, on the region's paper, like every other.
+            let doc = app.session.normal_document();
+            app.replace_startup_document(doc);
             app.start_screen();
             Ok(Box::new(AndroidShell {
                 app,

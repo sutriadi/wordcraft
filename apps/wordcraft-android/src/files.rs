@@ -63,7 +63,7 @@ impl AndroidFiles {
                     state.answers.insert(ticket.0, Picked::Contents(vec![(name, bytes)]));
                 }
                 None => {
-                    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)) };
+                    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)), handle: None };
                     intake.dropped(vec![file]);
                 }
             }
